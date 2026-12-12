@@ -1,0 +1,95 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tecelao-scripts
+data:
+  preparar.py: |
+    import os
+    import numpy as np
+    from PIL import Image
+    from skimage.draw import line
+
+    num_pregos = int(os.environ.get("TOTAL_PREGOS", 144))
+
+    # Certifique-se de que /dados/entrada.png já esteja no PVC antes de rodar
+    img = Image.open("/dados/entrada.png").convert("L").resize((500, 500))
+    matriz_img = 255.0 - np.array(img, dtype=np.float32)
+
+    centro = matriz_img.shape[0] // 2
+    raio = centro - 2
+    angulos = np.linspace(0, 2 * np.pi, num_pregos, endpoint=False)
+    pregos = [
+        (int(centro + raio * np.cos(a)), int(centro + raio * np.sin(a)))
+        for a in angulos
+    ]
+
+    linhas_cache = {}
+    for i in range(num_pregos):
+        for j in range(i + 1, num_pregos):
+            x0, y0 = pregos[i]
+            x1, y1 = pregos[j]
+            rr, cc = line(y0, x0, y1, x1)
+            linhas_cache[f"{i}_{j}"] = np.ravel_multi_index((rr, cc), matriz_img.shape)
+
+    # Salva em arquivo temporário e renomeia (operação atômica para evitar leitura incompleta)
+    np.savez_compressed("/dados/mapa_temp.npz", matriz=matriz_img, **linhas_cache)
+    os.rename("/dados/mapa_temp.npz", "/dados/mapa_precalculado.npz")
+    print("Pré-cálculo concluído com sucesso!")
+
+  worker.py: |
+    import os
+    import json
+    import numpy as np
+
+    pod_index = int(os.environ.get("JOB_COMPLETION_INDEX", 0))
+    total_workers = int(os.environ.get("TOTAL_WORKERS", 1))
+    num_pregos = int(os.environ.get("TOTAL_PREGOS", 144))
+    num_linhas = int(os.environ.get("TOTAL_LINHAS", 1080))
+
+    dados = np.load("/dados/mapa_precalculado.npz")
+    matriz_plana = dados["matriz"].ravel().copy()
+
+    linhas = {}
+    for i in range(num_pregos):
+        for j in range(i + 1, num_pregos):
+            idx = dados[f"{i}_{j}"]
+            linhas[(i, j)] = idx
+            linhas[(j, i)] = idx
+
+    prego_atual = (num_pregos // total_workers) * pod_index
+    sequencia_pregos = [prego_atual]
+    peso_linha = 40.0
+
+    for _ in range(num_linhas):
+        melhor_prego = -1
+        melhor_score = -1.0
+        melhores_indices = None
+
+        for destino in range(num_pregos):
+            if destino == prego_atual:
+                continue
+            indices_linha = linhas[(prego_atual, destino)]
+            score = np.mean(matriz_plana[indices_linha])
+            if score > melhor_score:
+                melhor_score = score
+                melhor_prego = destino
+                melhores_indices = indices_linha
+
+        if melhor_prego == -1 or melhor_score <= 0:
+            break
+
+        matriz_plana[melhores_indices] = np.maximum(0, matriz_plana[melhores_indices] - peso_linha)
+        prego_atual = melhor_prego
+        sequencia_pregos.append(prego_atual)
+
+    erro_final = float(np.sum(matriz_plana))
+    with open(f"/dados/resultado_pod_{pod_index}.json", "w") as f:
+        json.dump({
+            "pod_index": pod_index,
+            "prego_inicial": sequencia_pregos[0],
+            "erro": erro_final,
+            "sequencia": sequencia_pregos
+        }, f)
+    print(f"Pod {pod_index} finalizado! Erro residual: {erro_final:.2f}")
+
+

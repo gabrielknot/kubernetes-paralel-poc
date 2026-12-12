@@ -1,0 +1,71 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: algoritmo-tecelao
+spec:
+  completions: 6
+  parallelism: 6
+  completionMode: Indexed
+  template:
+    spec:
+      restartPolicy: OnFailure
+      # 1. Etapa de Preparação (apenas 1 Pod executa, os outros aguardam)
+      initContainers:
+      - name: pre-calculo
+        image: python:3.11-slim
+        env:
+        - name: TOTAL_PREGOS
+          value: "144"
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            if [ ! -f /dados/mapa_precalculado.npz ]; then
+              if mkdir /dados/lock 2>/dev/null; then
+                echo "Ganhei a trava! Calculando ângulos e linhas..."
+                pip install --no-cache-dir numpy pillow scikit-image
+                python /scripts/preparar.py
+              else
+                echo "Outro Pod já está calculando. Aguardando..."
+                while [ ! -f /dados/mapa_precalculado.npz ]; do
+                  sleep 2
+                done
+              fi
+            fi
+            echo "Mapa pronto! Iniciando worker..."
+        volumeMounts:
+        - name: dados-compartilhados
+          mountPath: /dados
+        - name: scripts-volume
+          mountPath: /scripts
+
+      # 2. Etapa Paralela (todos os 6 Pods rodam ao mesmo tempo)
+      containers:
+      - name: worker
+        image: python:3.11-slim
+        env:
+        - name: TOTAL_PREGOS
+          value: "144"
+        - name: TOTAL_LINHAS
+          value: "1080"
+        - name: TOTAL_WORKERS
+          value: "6"
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            pip install --no-cache-dir numpy
+            python /scripts/worker.py
+        volumeMounts:
+        - name: dados-compartilhados
+          mountPath: /dados
+        - name: scripts-volume
+          mountPath: /scripts
+
+      volumes:
+      - name: dados-compartilhados
+        persistentVolumeClaim:
+          claimName: tecelao-dados-pvc
+      - name: scripts-volume
+        configMap:
+          name: tecelao-scripts
+
+

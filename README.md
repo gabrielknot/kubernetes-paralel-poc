@@ -227,3 +227,21 @@ kubectl get pods -l job-name=algoritmo-tecelao -w
 Use o código com cuidado.
 Dica de produção: Em vez de rodar pip install toda vez que um Pod sobe, crie um Dockerfile simples instalando numpy, pillow e scikit-image uma única vez. Isso reduz o tempo de inicialização de cada Pod de ~20 segundos para menos de 1 segundo.
 
+``` bash
+# 1. Atualiza o ConfigMap e inicia os workers paralelos
+kubectl apply -f scripts-configmap.yaml
+kubectl apply -f job-tecelao.yaml
+
+# 2. Aguarda todos os 6 workers terminarem (timeout de 10 minutos)
+kubectl wait --for=condition=complete --timeout=600s job/algoritmo-tecelao
+
+# 3. Dispara o Job final de consolidação e aguarda terminar
+kubectl apply -f job-consolidar.yaml
+kubectl wait --for=condition=complete --timeout=120s job/consolidar-tecelao
+
+# 4. Copia a imagem final e a lista vencedora do PVC para a sua máquina
+POD_FINAL=$(kubectl get pods -l job-name=consolidar-tecelao -o jsonpath='{.items[0].metadata.name}')
+kubectl cp "$POD_FINAL":/dados/quadro_final.png ./quadro_final.png
+kubectl cp "$POD_FINAL":/dados/vencedor.json ./vencedor.json
+
+```
